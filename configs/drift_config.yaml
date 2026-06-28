@@ -1,0 +1,49 @@
+# configs/drift_config.yaml
+# Standalone config for the drift monitoring daemon.
+# Can be run independently of the training pipeline.
+
+monitor:
+  poll_interval_seconds: 30       # how often to check for new predictions
+  prediction_log: monitoring/logs/predictions.jsonl
+  reference_data: data/registry/reference_embeddings.npy
+  output_dir: monitoring/drift_reports/
+
+detectors:
+  mmd:
+    enabled: true
+    kernel: rbf
+    p_threshold: 0.05
+    n_permutations: 200
+    window_size: 200
+
+  ks:
+    enabled: true
+    p_threshold: 0.01
+    correction: bonferroni
+    window_size: 200
+
+  psi:
+    enabled: true
+    n_bins: 10
+    major_threshold: 0.2
+    window_size: 200
+
+  cusum:
+    enabled: true
+    threshold: 5.0
+    window_size: 50              # CUSUM is more sensitive, use smaller window
+
+  prediction_drift:
+    enabled: true
+    p_threshold: 0.05
+    window_size: 500
+
+alerts:
+  log_file: monitoring/alerts/drift_alerts.jsonl
+  cooldown_minutes: 60
+
+triggers:
+  pipeline_script: scripts/run_pipeline.py
+  config: configs/pipeline_config.yaml
+  min_new_samples: 500
+  max_frequency_hours: 24

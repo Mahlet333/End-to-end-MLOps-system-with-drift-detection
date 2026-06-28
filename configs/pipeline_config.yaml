@@ -1,0 +1,233 @@
+# ─────────────────────────────────────────────────────
+# Project 2: MLOps Pipeline — Master Config
+# ─────────────────────────────────────────────────────
+
+project:
+  name: surface-inspection-mlops
+  version: "1.0.0"
+  description: End-to-end MLOps pipeline with drift detection
+
+# ── Data ──────────────────────────────────────────────
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  registry_dir: data/registry
+
+  # Schema for validation at ingestion
+  schema:
+    image_size: [512, 512]
+    channels: 3
+    label_column: label
+    feature_columns: [embedding]        # extracted feature vectors
+    required_columns: [image_path, label, category, split]
+
+  # Dataset versioning
+  versioning:
+    enabled: true
+    format: "{name}_v{version}_{timestamp}"
+    store_checksums: true
+
+  # Train/val/test split strategy
+  splits:
+    train: 0.7
+    val:   0.15
+    test:  0.15
+    stratify_by: [label, category]
+    seed: 42
+
+# ── Feature Engineering ───────────────────────────────
+features:
+  # Feature extraction backbone (produces embedding vectors)
+  backbone: efficientnet_b0
+  embedding_dim: 1280
+  pool: avg                           # avg or max pooling
+
+  # Feature selection (applied PER FOLD to prevent leakage)
+  selection:
+    enabled: true
+    methods:
+      - name: anova_f                 # ANOVA F-test
+        k_best: 256                   # keep top 256 features
+      - name: rfe                     # Recursive Feature Elimination
+        n_features: 128               # final feature count
+        estimator: random_forest
+    # Note: selection is fit on TRAIN fold only, applied to val/test
+    # This is the critical anti-leakage constraint
+
+# ── Model ─────────────────────────────────────────────
+model:
+  type: ensemble                      # ensemble of classifiers
+  members:
+    - name: random_forest
+      params:
+        n_estimators: 200
+        max_depth: 15
+        min_samples_leaf: 2
+        class_weight: balanced
+    - name: gradient_boosting
+      params:
+        n_estimators: 200
+        learning_rate: 0.05
+        max_depth: 5
+        subsample: 0.8
+    - name: svm
+      params:
+        C: 1.0
+        kernel: rbf
+        probability: true             # needed for soft voting
+        class_weight: balanced
+
+  ensemble:
+    strategy: soft_voting             # average predicted probabilities
+    calibration: isotonic             # Platt scaling / isotonic regression
+
+  cross_validation:
+    n_folds: 5
+    strategy: stratified_k_fold
+    shuffle: true
+    seed: 42
+
+# ── Training ──────────────────────────────────────────
+training:
+  early_stopping:
+    enabled: true
+    metric: val_roc_auc
+    patience: 10
+    min_delta: 0.001
+
+  threshold_tuning:
+    enabled: true
+    metric: f1                        # optimize decision threshold for F1
+    search_range: [0.1, 0.9]
+    n_steps: 80
+
+# ── Evaluation ────────────────────────────────────────
+evaluation:
+  primary_metric: roc_auc
+  report_metrics:
+    - roc_auc
+    - pr_auc
+    - f1
+    - precision
+    - recall
+    - accuracy
+    - mcc                             # Matthews Correlation Coefficient
+  # Minimum performance bar to promote a model to registry
+  promotion_thresholds:
+    roc_auc: 0.85
+    f1: 0.80
+
+# ── Model Registry ────────────────────────────────────
+registry:
+  db_url: sqlite:///models/registry/registry.db
+  artifact_dir: models/registry/artifacts
+  stages:                             # promotion stages
+    - development
+    - staging
+    - production
+  max_versions_per_stage: 3
+
+# ── Deployment ────────────────────────────────────────
+deployment:
+  api:
+    host: 0.0.0.0
+    port: 8000
+    workers: 4
+    max_batch_size: 32
+    request_timeout_s: 10.0
+    enable_metrics: true              # Prometheus /metrics endpoint
+
+  onnx:
+    enabled: true
+    opset: 17
+    optimize: true
+
+  serving:
+    model_stage: production           # serve this stage from registry
+    fallback_stage: staging           # fallback if production unavailable
+
+# ── Drift Detection ───────────────────────────────────
+drift:
+  # Reference window: data used to characterize "normal" distribution
+  reference:
+    source: training                  # use training set as reference
+    n_samples: 1000                   # how many samples to store
+
+  # Sliding window over production traffic
+  detection_window:
+    n_samples: 200                    # samples per window
+    stride: 50                        # slide by 50 samples at a time
+
+  detectors:
+    # Maximum Mean Discrepancy — works on full embedding vectors
+    mmd:
+      enabled: true
+      kernel: rbf
+      p_threshold: 0.05               # reject null hypothesis if p < 0.05
+      n_permutations: 200             # bootstrap permutations for p-value
+
+    # Kolmogorov-Smirnov — univariate, run on each feature dimension
+    ks:
+      enabled: true
+      p_threshold: 0.01
+      correction: bonferroni          # multiple testing correction
+
+    # Population Stability Index — industry standard covariate shift metric
+    psi:
+      enabled: true
+      n_bins: 10
+      threshold:
+        no_shift: 0.1
+        minor_shift: 0.2              # PSI > 0.2 = major shift
+        major_shift: 0.25
+
+    # CUSUM — sequential change-point detection for gradual drift
+    cusum:
+      enabled: true
+      target_mean: 0.0               # expected mean of monitored stat
+      std_multiplier: 1.0            # sensitivity (lower = more sensitive)
+      threshold: 5.0                 # alarm threshold
+
+    # Prediction drift — monitor model output distribution
+    prediction:
+      enabled: true
+      method: chi_square             # for discrete outputs
+      p_threshold: 0.05
+
+  # What to do when drift is detected
+  alerts:
+    channels:
+      - type: log
+        level: WARNING
+      - type: file
+        path: monitoring/alerts/drift_alerts.jsonl
+    cooldown_minutes: 60             # don't re-alert within this window
+
+  triggers:
+    auto_retrain:
+      enabled: true
+      conditions:
+        - detector: mmd
+          severity: major
+        - detector: psi
+          severity: major
+      min_new_samples: 500           # need this many new samples before retraining
+      max_retrain_frequency_hours: 24
+
+# ── Monitoring ────────────────────────────────────────
+monitoring:
+  prometheus:
+    enabled: true
+    port: 9090
+  metrics:
+    - inference_latency_ms
+    - inference_throughput_rps
+    - prediction_confidence_mean
+    - prediction_confidence_p5
+    - drift_mmd_statistic
+    - drift_psi
+    - model_version
+    - request_errors_total
+  log_predictions: true
+  prediction_log_path: monitoring/logs/predictions.jsonl
+  sample_rate: 1.0                   # log 100% of predictions (reduce in prod)

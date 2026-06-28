@@ -1,0 +1,81 @@
+# deployment/docker/docker-compose.yml
+# Full MLOps stack:
+#   - inference-api:   FastAPI inference server
+#   - drift-monitor:   Background drift detection daemon
+#   - prometheus:      Metrics collection
+#
+# Usage:
+#   docker-compose up                    # start all services
+#   docker-compose up inference-api      # start API only
+#   docker-compose logs -f drift-monitor # tail monitor logs
+
+version: "3.9"
+
+services:
+
+  # ── Inference API ───────────────────────────────────────────────────────────
+  inference-api:
+    build:
+      context: ../..
+      dockerfile: deployment/docker/Dockerfile
+    image: surface-inspection-api:latest
+    container_name: mlops-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../../data:/app/data
+      - ../../models:/app/models
+      - ../../monitoring:/app/monitoring
+      - ../../configs:/app/configs
+    environment:
+      - PYTHONPATH=/app
+      - CUDA_VISIBLE_DEVICES=0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  # ── Drift Monitor ───────────────────────────────────────────────────────────
+  drift-monitor:
+    image: surface-inspection-api:latest
+    container_name: mlops-drift-monitor
+    depends_on:
+      inference-api:
+        condition: service_healthy
+    volumes:
+      - ../../data:/app/data
+      - ../../models:/app/models
+      - ../../monitoring:/app/monitoring
+      - ../../configs:/app/configs
+    environment:
+      - PYTHONPATH=/app
+    command: ["python", "drift/monitors/monitor.py", "--config", "configs/drift_config.yaml"]
+    restart: unless-stopped
+
+  # ── Prometheus ──────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: mlops-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
